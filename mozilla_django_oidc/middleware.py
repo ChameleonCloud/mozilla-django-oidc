@@ -1,17 +1,20 @@
+import json
 import logging
 import time
 from re import Pattern as re_Pattern
 from urllib.parse import quote, urlencode
 
-from django.contrib.auth import BACKEND_SESSION_KEY
+from django.contrib import auth
 from django.http import HttpResponseRedirect, JsonResponse
 from django.urls import reverse
 from django.utils.crypto import get_random_string
 from django.utils.deprecation import MiddlewareMixin
 from django.utils.functional import cached_property
 from django.utils.module_loading import import_string
+import requests
+from requests.auth import HTTPBasicAuth
 
-from mozilla_django_oidc.auth import OIDCAuthenticationBackend
+from mozilla_django_oidc.auth import OIDCAuthenticationBackend, store_tokens
 from mozilla_django_oidc.utils import (
     absolutify,
     add_state_and_verifier_and_nonce_to_session,
@@ -93,6 +96,11 @@ class SessionRefresh(MiddlewareMixin):
                 exempt_patterns.add(url_pattern)
         return exempt_patterns
 
+    @property
+    def logout_redirect_url(self):
+        """Return the logout url defined in settings."""
+        return self.get_settings('LOGOUT_REDIRECT_URL', '/')
+
     def is_refreshable_url(self, request):
         """Takes a request and returns whether it triggers a refresh examination
 
@@ -102,7 +110,7 @@ class SessionRefresh(MiddlewareMixin):
 
         """
         # Do not attempt to refresh the session if the OIDC backend is not used
-        backend_session = request.session.get(BACKEND_SESSION_KEY)
+        backend_session = request.session.get(auth.BACKEND_SESSION_KEY)
         is_oidc_enabled = True
         if backend_session:
             auth_backend = import_string(backend_session)
@@ -116,20 +124,53 @@ class SessionRefresh(MiddlewareMixin):
             and not any(pat.match(request.path) for pat in self.exempt_url_patterns)
         )
 
-    def process_request(self, request):
+    def is_expired(self, request):
         if not self.is_refreshable_url(request):
             LOGGER.debug("request is not refreshable")
-            return
+            return False
 
-        expiration = request.session.get("oidc_id_token_expiration", 0)
+        expiration = request.session.get("oidc_token_expiration", 0)
         now = time.time()
         if expiration > now:
             # The id_token is still valid, so we don't have to do anything.
             LOGGER.debug("id token is still valid (%s > %s)", expiration, now)
+            return False
+
+        return True
+
+    def process_request(self, request):
+        if not self.is_expired(request):
             return
 
         LOGGER.debug("id token has expired")
-        # The id_token has expired, so we have to re-authenticate silently.
+        return self.finish(request, prompt_reauth=True)
+
+    def finish(self, request, prompt_reauth=True):
+        """Finish request handling, dispatching XHR vs redirect responses.
+
+        Should only be called when the session is determined to be expired.
+        XHR requests receive a 403 JSON response; non-XHR requests are
+        redirected to re-authenticate when prompt_reauth=True, otherwise
+        allowed through (e.g. transient token-refresh errors).
+        """
+        default_response = None
+        xhr_response_json = {"error": "the authentication session has expired"}
+        if prompt_reauth:
+            refresh_url = self._prepare_reauthorization(request)
+            default_response = HttpResponseRedirect(refresh_url)
+            xhr_response_json["refresh_url"] = refresh_url
+
+        if request.headers.get("x-requested-with") == "XMLHttpRequest":
+            xhr_response = JsonResponse(xhr_response_json, status=403)
+            if "refresh_url" in xhr_response_json:
+                xhr_response["refresh_url"] = xhr_response_json["refresh_url"]
+            return xhr_response
+        else:
+            return default_response
+
+    def _prepare_reauthorization(self, request):
+        # Constructs a silent re-auth redirect. State and nonce are stored in
+        # the session so the callback view can verify them.
         auth_url = self.OIDC_OP_AUTHORIZATION_ENDPOINT
         client_id = self.OIDC_RP_CLIENT_ID
         state = get_random_string(self.OIDC_STATE_SIZE)
@@ -186,17 +227,71 @@ class SessionRefresh(MiddlewareMixin):
         request.session["oidc_login_next"] = request.get_full_path()
 
         query = urlencode(params, quote_via=quote)
-        redirect_url = "{url}?{query}".format(url=auth_url, query=query)
-        if request.headers.get("x-requested-with") == "XMLHttpRequest":
-            # Almost all XHR request handling in client-side code struggles
-            # with redirects since redirecting to a page where the user
-            # is supposed to do something is extremely unlikely to work
-            # in an XHR request. Make a special response for these kinds
-            # of requests.
-            # The use of 403 Forbidden is to match the fact that this
-            # middleware doesn't really want the user in if they don't
-            # refresh their session.
-            response = JsonResponse({"refresh_url": redirect_url}, status=403)
-            response["refresh_url"] = redirect_url
-            return response
-        return HttpResponseRedirect(redirect_url)
+        return "{url}?{query}".format(url=auth_url, query=query)
+
+
+class RefreshOIDCAccessToken(SessionRefresh):
+    """Refreshes the session by exchanging a stored refresh token with the OIDC provider.
+
+    Falls back to silent re-authentication when no refresh token is stored or
+    when the token endpoint returns a 400 (expired/revoked token per RFC 6749 §5.2).
+    """
+
+    def process_request(self, request):
+        if not self.is_expired(request):
+            return
+
+        token_url = import_from_settings("OIDC_OP_TOKEN_ENDPOINT")
+        client_id = import_from_settings("OIDC_RP_CLIENT_ID")
+        client_secret = import_from_settings("OIDC_RP_CLIENT_SECRET")
+        refresh_token = request.session.get("oidc_refresh_token")
+
+        if not refresh_token:
+            LOGGER.debug("no refresh token stored")
+            return self.finish(request, prompt_reauth=True)
+
+        token_payload = {
+            "grant_type": "refresh_token",
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+        }
+
+        req_auth = None
+        if self.get_settings("OIDC_TOKEN_USE_BASIC_AUTH", False):
+            req_auth = HTTPBasicAuth(token_payload.pop("client_id"), token_payload.pop("client_secret"))
+
+        try:
+            response = requests.post(
+                token_url,
+                auth=req_auth,
+                data=token_payload,
+                verify=import_from_settings("OIDC_VERIFY_SSL", True),
+            )
+            response.raise_for_status()
+            token_info = response.json()
+        except requests.exceptions.Timeout:
+            LOGGER.debug("timed out refreshing access token")
+            return self.finish(request, prompt_reauth=False)
+        except requests.exceptions.HTTPError as exc:
+            status_code = exc.response.status_code
+            LOGGER.debug("http error %s when refreshing access token", status_code)
+            # OAuth error response will be a 400 for various situations, including
+            # an expired token. https://datatracker.ietf.org/doc/html/rfc6749#section-5.2
+            return self.finish(request, prompt_reauth=(status_code == 400))
+        except json.JSONDecodeError:
+            LOGGER.debug("malformed response when refreshing access token")
+            return self.finish(request, prompt_reauth=False)
+        except Exception as exc:
+            LOGGER.debug("unknown error occurred when refreshing access token: %s", exc)
+            return self.finish(request, prompt_reauth=False)
+
+        # Until we can properly validate an ID token on the refresh response
+        # per the spec[1], we intentionally drop the id_token.
+        # [1]: https://openid.net/specs/openid-connect-core-1_0.html#RefreshTokenResponse
+        store_tokens(
+            request.session,
+            access_token=token_info.get("access_token"),
+            id_token=None,
+            refresh_token=token_info.get("refresh_token"),
+        )
