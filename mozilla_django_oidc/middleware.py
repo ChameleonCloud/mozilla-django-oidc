@@ -259,6 +259,7 @@ class RefreshOIDCAccessToken(SessionRefresh):
                 data=token_payload,
                 verify=import_from_settings('OIDC_VERIFY_SSL', True)
             )
+            raise requests.exceptions.HTTPError()
             response.raise_for_status()
             token_info = response.json()
         except requests.exceptions.Timeout:
