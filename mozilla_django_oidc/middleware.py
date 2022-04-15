@@ -165,11 +165,13 @@ class SessionRefresh(MiddlewareMixin):
         """
         default_response = None
         xhr_response_json = {'error': 'the authentication session has expired'}
+
+        refresh_url = self._prepare_reauthorization(request)
+        xhr_response_json['refresh_url'] = refresh_url
+
         if prompt_reauth:
             # The id_token has expired, so we have to re-authenticate silently.
-            refresh_url = self._prepare_reauthorization(request)
             default_response = HttpResponseRedirect(refresh_url)
-            xhr_response_json['refresh_url'] = refresh_url
 
         if request.headers.get('x-requested-with') == 'XMLHttpRequest':
             xhr_response = JsonResponse(xhr_response_json, status=403)
